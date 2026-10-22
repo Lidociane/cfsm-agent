@@ -26,6 +26,32 @@ wget -O- https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.sh 
 
 支持 `systemd --user` 的 Linux 可使用非 root 安装；执行安装时会使用当前用户，不会新建用户；二进制、配置和流量文件会写入 `~/.cf-probe/`，自启动使用 `systemd --user`。Synology DSM、OpenWrt、Alpine/OpenRC 以及其他不支持 `systemd --user` 的系统请使用 root 权限安装。部分 Linux 系统从旧的 root Go 版切换到非 root 安装时，需要先在 root 下卸载旧版 agent.
 
+## 自动发现安装（不传 `-id`）
+
+服务端在「设置 → 站点设置」开启**自动发现**后，安装时可以省略 `-id`，由服务端在首次上报时自动建号。
+
+Linux、OpenWrt、Synology DSM、FreeBSD、macOS：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.sh | sh -s -- install -secret=SECRET -url=WORKER_URL
+```
+
+指定服务器名称（不传则使用本机公网 IPv4，没有 IPv4 时使用 IPv6）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.sh | sh -s -- install -secret=SECRET -url=WORKER_URL -name=hk-1
+```
+
+Windows（管理员 PowerShell）：
+
+```powershell
+$script = "$env:TEMP\install-cf-probe.ps1"
+Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.ps1" -OutFile $script -UseBasicParsing
+PowerShell -ExecutionPolicy Bypass -File $script install -secret=SECRET -url=WORKER_URL -name=hk-1
+```
+
+不传 `-id` 时，Agent 启动后只走 POST 上报：首次上报由服务端创建服务器并返回 ID，Agent 立即写入配置文件（`SERVER_ID`），随后按服务端下发的 `connection_mode` 决定是否切换到 WSS。建号成功的日志为「自动发现已创建服务器」，约 2 分钟后面板才会显示该服务器。若写入配置失败，ID 仍会在本次运行内生效，Agent 会在后续上报中持续重试写入；若始终写不进去，重启后会重新走建号流程——同名会中止退出，名称变化（例如公网 IP 改变）则会建出一台重复服务器，请及时修复配置目录权限。服务端已存在同名服务器（`reused`）、建号失败（`failed`），或服务端未开启自动发现（空 `id` 上报只收到普通 404）时，Agent 只输出一条提示便直接退出：既不复用同名服务器、也不重试，磁盘上不会留下任何标记文件；服务管理器的重启策略已改为仅在异常退出时重启，因此不会被自动拉起（`systemctl status cf-probe` 显示为已停止）。修复后重新执行 `install` 并传入 `-id` 即可恢复。
+
 ## Windows 安装
 
 请使用管理员权限打开 PowerShell，然后执行：
@@ -56,7 +82,8 @@ curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.s
 
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
-| `-id=SERVER_ID` | 服务器 ID，首次安装必填 | 无 |
+| `-id=SERVER_ID` | 服务器 ID，首次安装必填；服务端开启自动发现时可省略 | 无 |
+| `-name=NAME` | 自动建号时的服务器名称，未传则使用本机公网 IPv4（无 IPv4 时用 IPv6） | 公网 IP |
 | `-secret=SECRET` | 服务器密钥，首次安装必填 | 无 |
 | `-url=WORKER_URL` | Worker 上报地址，首次安装必填 | 无 |
 | `-interval=N` | 上报间隔，单位秒 | `60` |
@@ -73,15 +100,36 @@ curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.s
 | `-rx_correction=N` | 下行流量校正，单位 GB | 空 |
 | `-tx_correction=N` | 上行流量校正，单位 GB | 空 |
 | `-debug=0\|1` | 是否开启调试日志 | `0` |
-| `-no_start` | 安装后不立即启动服务 | 不启用 |
 
-再次执行 `install` 时，如果本机已有配置文件，程序会以已有配置为基础，只覆盖本次显式传入的参数，未传入的参数保留旧值（例如只传 `-auto_update=1` 就只修改自动更新开关）。首次安装（本机无已有配置）时 `-id`、`-secret`、`-url` 仍为必填。
+再次执行 `install` 时，如果本机已有配置文件，程序会以已有配置为基础，只覆盖本次显式传入的参数，未传入的参数保留旧值（例如只传 `-auto_update=1` 就只修改自动更新开关）。首次安装（本机无已有配置）时 `-secret`、`-url` 必填；`-id` 在服务端开启自动发现时可省略，具体见[自动发现安装](#自动发现安装不传--id)。
 
 自动更新默认关闭。安装时传入 `-auto_update=1` 后，Agent 启动时会检查 GitHub release，之后每 6 小时检查一次；稳定版按版本号更新，`Snapshot-` 版本会跟随最新可用 Snapshot prerelease。自动更新只由本地 `AUTO_UPDATE` 配置控制，不依赖面板返回 `update=1`。如果安装时配置了 `--install-ghproxy`，代理会写入本地配置并用于后续自动更新；该本地字段不参与远端配置 MD5 对比。自动更新的检查结果、调度结果和失败原因始终以 info 级日志输出，无需开启 debug；系统级 nohup 环境下安装过程的输出会追加到 `/var/log/cf-probe.log`，systemd 环境可通过 `journalctl -u 'cf-probe-auto-update-*'` 查看。
+
+自动更新要求目标 release 提供 `checksums.txt`，且其中包含对应资产的 SHA-256；校验文件不可用、校验不符、下载为空或超出 512 MiB 时会停止本次更新，继续运行当前版本。Linux ARM32 按当前二进制构建时的 `GOARM` 选择 `armv5`、`armv6` 或 `armv7` 资产；无法确定兼容级别时跳过自动更新。ARMv6/v7 的软浮点构建也会跳过自动更新，避免替换为需要硬件浮点的发布资产。
 
 普通用户安装时，自动更新会在 `~/.cf-probe/` 内下载并替换当前用户的二进制，随后退出当前进程，由 `systemd --user` 或 macOS LaunchAgent 按服务重启策略拉起新版本；不会触碰 root 路径或系统级服务。
 
 更新检查（`api.github.com`）、新二进制下载（`github.com`）、指标上报以及公网 IP 查询的 DNS 解析默认使用系统原生 DNS；仅在配置了 `--install-ghproxy`（通常为系统 DNS 被污染的国内服务器）或通过环境变量 `CF_PROBE_UPDATE_DNS` 显式指定 DNS 服务器时，才启用 Agent 内置的公共 DNS 轮询解析（阿里、DNSPod、114、Cloudflare、Google，UDP 53），此时不依赖系统 DNS，内置 DNS 全部不可用时回退系统 DNS。`CF_PROBE_UPDATE_DNS` 会自动补全 `:53` 端口（如 `CF_PROBE_UPDATE_DNS=223.5.5.5`）。root/system 模式更新时 Agent 会把新二进制下载到配置目录，再调度新二进制执行自身的 `install` 完成替换并重启服务；普通用户模式按上一段直接自替换。两种模式都不经过 install.sh 和 curl；下载或调度失败时旧版本不受影响，下次检查自动重试。如 `github.com` 完全不可达，可配置 `--install-ghproxy` 代理（仅用于二进制文件下载；`api.github.com` 的版本检查始终直连，gh-proxy 类服务不支持 API 转发）。
+
+## 支持的架构
+
+安装脚本根据 `uname -m` 选择对应的 release 资产（资产名形如 `cf-probe-linux-<后缀>`）：
+
+| `uname -m` | 资产后缀 |
+| --- | --- |
+| `x86_64` / `amd64` | `amd64` |
+| `aarch64` / `arm64` | `arm64` |
+| `i386` / `i686` | `386` |
+| `armv5*` / `armv6*` / `armv7*` / `armv8l` | `armv5` / `armv6` / `armv7`；FreeBSD 统一为 `arm` |
+| `mips*` / `mipsel` / `lmips`（32 位） | `mips`（大端） / `mipsle`（小端），字节序见下 |
+| `mips64*` / `mips64el`（64 位） | `mips64`（大端） / `mips64le`（小端），字节序见下 |
+| `loongarch64` | `loong64` |
+
+MIPS 的字节序**不能**靠 `uname -m` 判断：现代 OpenWrt 内核在大端（ath79/ar71xx）和小端（ramips MT762x）设备上都返回 `mips`。安装脚本改为读取设备自身 shell 这个原生 ELF 的 `e_ident[EI_DATA]` 字节来确定字节序（探测目标不是刚下载的二进制，因为它可能正是错的那一个），据此在 `mips`/`mipsle`（及 `mips64`/`mips64le`）间选择；无法探测时按小端处理（OpenWrt 最常见的情形）。若选错字节序，内核会拒绝执行、BusyBox `sh` 会退回来把二进制当脚本报 `syntax error: unexpected "("`。
+
+MIPS（常见于 OpenWrt 路由器）资产统一使用 `GOMIPS=softfloat` 构建：softfloat 二进制不依赖 CPU 的浮点单元，在没有 FPU 的路由器上同样可以运行，在 hardfloat 用户态上也能正常工作。`uname -m` 无法区分浮点 ABI，因此只发布这一种变体；MIPS 及其他非主流架构的 CPU 使用率使用 `/proc/stat` 采样。
+
+未列出的架构（如 `riscv64`、`s390x`、`ppc64le`）没有发布资产，安装脚本会直接报 `unsupported architecture: <arch>`，请按 [从源码构建](#从源码构建) 自行编译。
 
 ## 安装位置
 
@@ -497,7 +545,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t cfsm-agent:local --loa
 
 ## 从源码构建
 
-需要 Go `1.24` 或更新版本。
+需要 Go `1.27.3` 或更新版本。
 
 ```bash
 git clone https://github.com/Lidociane/cfsm-agent.git

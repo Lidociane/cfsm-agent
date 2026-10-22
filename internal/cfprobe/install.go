@@ -19,6 +19,27 @@ func Install(opts InstallOptions, version string) error {
 		return err
 	}
 
+	existing, existingPath, existingErr := readInstallConfig(paths)
+	usingExistingConfig := existingErr == nil
+	if usingExistingConfig {
+		fmt.Printf("[INFO] 检测到已有配置，沿用 %s（本次只覆盖显式传入的参数）\n", existingPath)
+		flagConfig := opts.Config
+		opts.Config = existing
+		mergeExplicitInstallConfig(&opts.Config, flagConfig, opts.Explicit)
+	} else if opts.Secret == "" || opts.WorkerURL == "" {
+		printUsage(os.Stderr)
+		return errors.New("首次安装必须提供 -secret 和 -url，例如: cf-probe install -id=SERVER_ID -secret=SECRET -url=WORKER_URL")
+	}
+	if !usingExistingConfig || opts.ConfigMD5 == "" {
+		opts.ConfigMD5 = "none"
+	}
+	normalizeConfigIntervals(&opts.Config)
+
+	// Validate and sample before stopping either the current or a legacy service.
+	correctionNet, err := prepareInstallTrafficCorrection(opts, readNetBytes)
+	if err != nil {
+		return err
+	}
 	if !paths.UserMode {
 		if cleaned, residuals := cleanupLegacyInstall(paths); len(cleaned) > 0 || len(residuals) > 0 {
 			if len(cleaned) > 0 {
@@ -32,23 +53,6 @@ func Install(opts InstallOptions, version string) error {
 			}
 		}
 	}
-
-	existing, existingPath, existingErr := readInstallConfig(paths)
-	usingExistingConfig := existingErr == nil
-	if usingExistingConfig {
-		fmt.Printf("[INFO] Config source: %s\n", existingPath)
-		fmt.Printf("[INFO] 检测到已有配置，沿用 %s\n", paths.ConfigFile)
-		flagConfig := opts.Config
-		opts.Config = existing
-		mergeExplicitInstallConfig(&opts.Config, flagConfig, opts.Explicit)
-	} else if opts.ServerID == "" || opts.Secret == "" || opts.WorkerURL == "" {
-		printUsage(os.Stderr)
-		return errors.New("运行所需的 -id/-secret/-url 参数不完整")
-	}
-	if !usingExistingConfig || opts.ConfigMD5 == "" {
-		opts.ConfigMD5 = "none"
-	}
-	normalizeConfigIntervals(&opts.Config)
 
 	fmt.Printf("[INFO] Platform: %s/%s (%s)\n", runtime.GOOS, nativeArch(), platformName())
 	if paths.UserMode {
@@ -75,7 +79,7 @@ func Install(opts InstallOptions, version string) error {
 		return fmt.Errorf("写入配置失败: %w", err)
 	}
 	if opts.RXCorrectionGB != "" || opts.TXCorrectionGB != "" {
-		if err := applyTrafficCorrection(paths.TrafficFile, readNetBytes(opts.Interface), opts.Interface, opts.RXCorrectionGB, opts.TXCorrectionGB); err != nil {
+		if err := applyTrafficCorrection(paths.TrafficFile, correctionNet, opts.Interface, opts.RXCorrectionGB, opts.TXCorrectionGB); err != nil {
 			return err
 		}
 	}
@@ -85,13 +89,28 @@ func Install(opts InstallOptions, version string) error {
 	if err := prepareManagementLogFile(paths); err != nil {
 		return err
 	}
-	if !opts.NoStart {
-		if err := startService(paths, opts.Debug); err != nil {
-			return err
-		}
+	if err := startService(paths, opts.Debug); err != nil {
+		return err
 	}
 	printInstallSummary(paths, opts)
 	return nil
+}
+
+func prepareInstallTrafficCorrection(opts InstallOptions, readCounters func(string) (NetBytes, error)) (NetBytes, error) {
+	if opts.RXCorrectionGB == "" && opts.TXCorrectionGB == "" {
+		return NetBytes{}, nil
+	}
+	if _, err := parseTrafficCorrectionGB(opts.RXCorrectionGB); err != nil {
+		return NetBytes{}, err
+	}
+	if _, err := parseTrafficCorrectionGB(opts.TXCorrectionGB); err != nil {
+		return NetBytes{}, err
+	}
+	current, err := readCounters(opts.Interface)
+	if err != nil {
+		return NetBytes{}, fmt.Errorf("read network counters before traffic correction: %w", err)
+	}
+	return current, nil
 }
 
 func mergeExplicitInstallConfig(dst *Config, src Config, explicit map[string]bool) {
@@ -99,6 +118,8 @@ func mergeExplicitInstallConfig(dst *Config, src Config, explicit map[string]boo
 		switch name {
 		case "id":
 			dst.ServerID = src.ServerID
+		case "name":
+			dst.Name = src.Name
 		case "secret":
 			dst.Secret = src.Secret
 		case "url":
@@ -280,23 +301,25 @@ func printInstallSummary(paths Paths, opts InstallOptions) {
 	fmt.Printf("  Service     : %s\n", paths.ServiceName)
 	fmt.Printf("  Binary      : %s\n", paths.BinaryFile)
 	fmt.Printf("  Config      : %s\n", paths.ConfigFile)
-	fmt.Printf("  Server ID   : %s\n", opts.ServerID)
+	if opts.ServerID != "" {
+		fmt.Printf("  Server ID   : %s\n", opts.ServerID)
+	}
+	if opts.Name != "" {
+		fmt.Printf("  Server Name : %s\n", opts.Name)
+	}
 	fmt.Printf("  Secret      : ********\n")
 	fmt.Printf("  Worker URL  : %s\n", opts.WorkerURL)
-	fmt.Printf("  Report      : %d秒\n", opts.ReportInterval)
-	fmt.Printf("  Collect     : %d秒\n", opts.CollectInterval)
-	fmt.Printf("  Connection  : %s\n", opts.ConnectionMode)
-	fmt.Printf("  Auto Update : %v\n", opts.AutoUpdate)
 	fmt.Printf("  Debug       : %v\n", opts.Debug)
-	fmt.Printf("  Interface   : %s\n", firstNonEmpty(opts.Interface, "自动汇总"))
-	if opts.ResetDay == 0 {
-		fmt.Println("  Reset Day   : 不重置")
-	} else {
-		fmt.Printf("  Reset Day   : %d号\n", opts.ResetDay)
-	}
 	printProbeNodes(opts)
 	printManagementCommands(paths)
 	fmt.Println("===========================================")
+	if opts.ServerID == "" {
+		fmt.Println("")
+		fmt.Println("  本次未传 -id，由服务端在首次上报时自动建号：")
+		fmt.Println("    - 用上方「实时日志」命令查看，出现「自动发现已创建服务器」即建号成功")
+		fmt.Println("    - 建号成功后约 2 分钟，面板才会显示该服务器")
+		fmt.Println("    - 若出现「自动发现中止」或「自动发现失败」，服务会退出，按日志原因处理后重新执行 install")
+	}
 }
 
 func initSystem() string {
@@ -500,7 +523,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=%s run -debug=%s
-Restart=always
+Restart=on-failure
 RestartSec=5
 User=root
 Group=root
@@ -530,7 +553,7 @@ After=default.target
 [Service]
 Type=simple
 ExecStart=%s run -config=%s -debug=%s
-Restart=always
+Restart=on-failure
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
@@ -613,7 +636,10 @@ func writeLaunchdService(paths Paths, debug bool) error {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
 %s    <key>StandardOutPath</key>
     <string>%s</string>
     <key>StandardErrorPath</key>
@@ -676,7 +702,9 @@ func writeWindowsService(paths Paths, debug bool) error {
 	if err := writeWindowsTaskWrapper(paths, debug); err != nil {
 		return err
 	}
-	_ = runCommand("schtasks", "/Delete", "/TN", paths.ServiceName, "/F")
+	// Quiet: on a first install the task does not exist yet and schtasks would
+	// print a localized "系统找不到指定的文件" error to stderr.
+	_ = runCommandQuiet("schtasks", "/Delete", "/TN", paths.ServiceName, "/F")
 	taskXML, cleanup, err := writeWindowsScheduledTaskXML(paths, debug)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errWindowsService, err)
