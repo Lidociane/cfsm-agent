@@ -120,10 +120,10 @@ curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.s
 
 ```bash
 # 默认实例监控 eth0
-curl -fsSL https://raw.githubusercontent.com/huilang-me/cfsm-agent/main/install.sh | sh -s -- install -id=ID1 -secret=SECRET -url=WORKER_URL -interface=eth0
+curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.sh | sh -s -- install -id=ID1 -secret=SECRET -url=WORKER_URL -interface=eth0
 
 # 命名实例监控 eth1，与默认实例并存
-curl -fsSL https://raw.githubusercontent.com/huilang-me/cfsm-agent/main/install.sh | sh -s -- install -instance=eth1 -id=ID2 -secret=SECRET -url=WORKER_URL -interface=eth1
+curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.sh | sh -s -- install -instance=eth1 -id=ID2 -secret=SECRET -url=WORKER_URL -interface=eth1
 ```
 
 命名实例会使用独立的服务名（`cf-probe-NAME`）、配置目录（`~/.cf-probe-NAME` 或 `/etc/config/cf-probe-NAME`）、二进制、pid/日志、启动项和运行锁；安装、重装或卸载一个实例不会影响其他实例。`NAME` 只允许字母、数字、下划线、连字符，1-32 位，且必须以字母或数字开头；名称会统一转为小写（macOS/Windows 文件系统大小写不敏感，避免 `eth1` 与 `ETH1` 映射到同一套路径）。该能力以 Linux 为主要验证目标，macOS/Windows 使用相同的命名后缀机制。
@@ -239,8 +239,8 @@ curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.s
 使用 `-instance=NAME` 安装的实例需要指定实例名卸载；`--all` 会卸载默认实例和当前权限范围内的所有命名实例：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/huilang-me/cfsm-agent/main/install.sh | sh -s -- uninstall -instance=eth1
-curl -fsSL https://raw.githubusercontent.com/huilang-me/cfsm-agent/main/install.sh | sh -s -- uninstall --all
+curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.sh | sh -s -- uninstall -instance=eth1
+curl -fsSL https://raw.githubusercontent.com/Lidociane/cfsm-agent/main/install.sh | sh -s -- uninstall --all
 ```
 
 不带参数卸载只清理默认实例，不会影响命名实例。
