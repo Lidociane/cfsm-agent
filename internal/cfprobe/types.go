@@ -42,6 +42,9 @@ type Config struct {
 	ResetDay        int
 	ConnectionMode  string
 	PingMode        string
+	// PingSource 是探测使用的源 IP，本地安装参数 -ping_source 独占：
+	// 服务端下发的配置不能设置它，也不参与 ConfigMD5 比对。
+	PingSource string
 	// UA 是上报请求的自定义 User-Agent，由服务端通过独立通道下发（不参与 ConfigMD5 比对），
 	// 本地安装参数 -ua 只作为初值。
 	UA         string
@@ -53,6 +56,8 @@ type Config struct {
 }
 
 type Paths struct {
+	// Instance 为空表示默认实例（历史行为，路径与服务名保持 cf-probe 不变）。
+	Instance        string
 	ServiceName     string
 	BinaryFile      string
 	ConfigDir       string
@@ -74,10 +79,16 @@ type Paths struct {
 
 type InstallOptions struct {
 	Config
+	Instance       string
 	Debug          bool
 	RXCorrectionGB string
 	TXCorrectionGB string
 	Explicit       map[string]bool
+}
+
+type UninstallOptions struct {
+	Instance string
+	All      bool
 }
 
 type ProbeResult struct {

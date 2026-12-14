@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,9 +16,6 @@ import (
 
 const (
 	defaultPingTimeout      = 1500 * time.Millisecond
-	highLatencyThresholdMS  = 1000
-	pingHighLatencyRetries  = 3
-	retryDropThresholdTCPMS = 800
 	defaultTaskPingTCPPort  = 80
 	defaultMetricsTCPPort   = 80
 	dnsCacheTTL             = 30 * time.Minute
@@ -75,12 +70,28 @@ func splitProbeTarget(target string, defaultPort int) (string, int, error) {
 	return host, port, nil
 }
 
-func resolveFirstIP(ctx context.Context, host string) (string, error) {
+func ipFamily(ip net.IP) int {
+	if ip == nil {
+		return 0
+	}
+	if ip.To4() != nil {
+		return 4
+	}
+	return 6
+}
+
+// resolveFirstIP 解析目标地址。指定源 IP 时只接受同协议族的地址，避免双栈域名
+// 返回异族地址导致源地址绑定失败；缓存按协议族隔离，防止不同实例互相污染。
+func resolveFirstIP(ctx context.Context, host, source string) (string, error) {
 	host = strings.Trim(strings.TrimSpace(host), "[]")
 	if ip := net.ParseIP(host); ip != nil {
 		return host, nil
 	}
+	wantFamily := ipFamily(net.ParseIP(source))
 	key := strings.ToLower(host)
+	if wantFamily != 0 {
+		key += "\x00" + strconv.Itoa(wantFamily)
+	}
 	now := time.Now()
 	dnsCacheMu.RLock()
 	if entry, ok := dnsCache[key]; ok && now.Before(entry.expiresAt) {
@@ -94,31 +105,43 @@ func resolveFirstIP(ctx context.Context, host string) (string, error) {
 		return "", err
 	}
 	for _, addr := range addrs {
-		if addr.IP != nil {
-			ip := addr.IP.String()
-			dnsCacheMu.Lock()
-			dnsCache[key] = dnsCacheEntry{ip: ip, expiresAt: now.Add(dnsCacheTTL)}
-			dnsCacheMu.Unlock()
-			return ip, nil
+		if addr.IP == nil {
+			continue
 		}
+		if wantFamily != 0 && ipFamily(addr.IP) != wantFamily {
+			continue
+		}
+		ip := addr.IP.String()
+		dnsCacheMu.Lock()
+		dnsCache[key] = dnsCacheEntry{ip: ip, expiresAt: now.Add(dnsCacheTTL)}
+		dnsCacheMu.Unlock()
+		return ip, nil
 	}
 	return "", errors.New("no address")
 }
 
-func tcpPing(target string, defaultPort int, timeout time.Duration) (int, error) {
+func tcpPing(target string, defaultPort int, timeout time.Duration, source string) (int, error) {
 	host, port, err := splitProbeTarget(target, defaultPort)
 	if err != nil {
 		return -1, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	ip, err := resolveFirstIP(ctx, host)
+	ip, err := resolveFirstIP(ctx, host, source)
 	if err != nil {
 		return -1, err
 	}
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	dialer := net.Dialer{Timeout: timeout}
+	if source != "" {
+		srcIP := net.ParseIP(source)
+		if srcIP == nil {
+			return -1, fmt.Errorf("invalid ping source: %s", source)
+		}
+		dialer.LocalAddr = &net.TCPAddr{IP: srcIP}
+	}
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return -1, err
 	}
@@ -130,70 +153,7 @@ func tcpPing(target string, defaultPort int, timeout time.Duration) (int, error)
 	return ms, nil
 }
 
-func httpPing(target string, timeout time.Duration) (int, error) {
-	raw := strings.TrimSpace(target)
-	if raw == "" {
-		return -1, errors.New("empty target")
-	}
-	if strings.Contains(raw, ":") && !strings.Contains(raw, "[") {
-		if ip := net.ParseIP(raw); ip != nil && ip.To4() == nil {
-			raw = "[" + raw + "]"
-		}
-	}
-	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		raw = "http://" + raw
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return -1, err
-	}
-	targetHost := strings.Trim(parsed.Hostname(), "[]")
-	if targetHost == "" {
-		return -1, errors.New("empty host")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	targetIP, err := resolveFirstIP(ctx, targetHost)
-	cancel()
-	if err != nil {
-		return -1, err
-	}
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ip := targetIP
-			if strings.Trim(host, "[]") != targetHost {
-				resolved, err := resolveFirstIP(ctx, host)
-				if err != nil {
-					return nil, err
-				}
-				ip = resolved
-			}
-			return net.DialTimeout(network, net.JoinHostPort(ip, port), timeout)
-		},
-	}
-	defer transport.CloseIdleConnections()
-	client := http.Client{Timeout: timeout, Transport: transport}
-	start := time.Now()
-	resp, err := client.Get(parsed.String())
-	ms := int(time.Since(start).Milliseconds())
-	if ms < 1 {
-		ms = 1
-	}
-	if err != nil {
-		return -1, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		return ms, nil
-	}
-	return ms, fmt.Errorf("http status %d", resp.StatusCode)
-}
-
-func icmpPing(target string, timeout time.Duration) (int, error) {
+func icmpPing(target string, timeout time.Duration, source string) (int, error) {
 	host, _, err := splitProbeTarget(target, defaultTaskPingTCPPort)
 	if err != nil {
 		host = strings.Trim(strings.TrimSpace(target), "[]")
@@ -202,7 +162,7 @@ func icmpPing(target string, timeout time.Duration) (int, error) {
 		return -1, errors.New("empty target")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	ip, err := resolveFirstIP(ctx, host)
+	ip, err := resolveFirstIP(ctx, host, source)
 	defer cancel()
 	if err != nil {
 		return -1, err
@@ -214,6 +174,12 @@ func icmpPing(target string, timeout time.Duration) (int, error) {
 	}
 	pinger.Count = 1
 	pinger.Timeout = timeout
+	if source != "" {
+		if net.ParseIP(source) == nil {
+			return -1, fmt.Errorf("invalid ping source: %s", source)
+		}
+		pinger.Source = source
+	}
 	pinger.SetPrivileged(true)
 	if err := pinger.Run(); err != nil {
 		return -1, err
@@ -229,7 +195,7 @@ func icmpPing(target string, timeout time.Duration) (int, error) {
 	return ms, nil
 }
 
-func measureProbe(kind, target string, count, defaultPort int, log logger) ProbeResult {
+func measureProbe(kind, target, source string, count, defaultPort int, log logger) ProbeResult {
 	if strings.TrimSpace(target) == "" {
 		return ProbeResult{RTTMs: -1, Loss: 100, OK: false}
 	}
@@ -248,9 +214,9 @@ func measureProbe(kind, target string, count, defaultPort int, log logger) Probe
 		var ms int
 		var err error
 		if kind == pingModeICMP {
-			ms, err = icmpPing(target, defaultPingTimeout)
+			ms, err = icmpPing(target, defaultPingTimeout, source)
 		} else {
-			ms, err = tcpPing(target, defaultPort, defaultPingTimeout)
+			ms, err = tcpPing(target, defaultPort, defaultPingTimeout, source)
 		}
 		if err == nil {
 			ok++
@@ -293,48 +259,3 @@ func medianInt(values []int) int {
 	return median
 }
 
-func measurePing(kind, target string, timeout time.Duration) (int, error) {
-	return measurePingWithRetries(kind, target, timeout, defaultTaskPingTCPPort)
-}
-
-func measurePingWithRetries(kind, target string, timeout time.Duration, defaultPort int) (int, error) {
-	return retryMeasuredPing(kind, func() (int, error) {
-		switch kind {
-		case "icmp":
-			return icmpPing(target, timeout)
-		case "tcp":
-			return tcpPing(target, defaultPort, timeout)
-		case "http":
-			return httpPing(target, timeout)
-		default:
-			return -1, fmt.Errorf("unsupported ping type %q", kind)
-		}
-	})
-}
-
-func retryMeasuredPing(kind string, measure func() (int, error)) (int, error) {
-	latency, err := measure()
-	if err != nil {
-		return -1, err
-	}
-	firstLatency := latency
-	if latency <= highLatencyThresholdMS || pingHighLatencyRetries <= 0 {
-		return latency, nil
-	}
-	for i := 0; i < pingHighLatencyRetries; i++ {
-		second, err := measure()
-		if err != nil {
-			return -1, err
-		}
-		if second <= highLatencyThresholdMS {
-			if kind == "tcp" && firstLatency-second > retryDropThresholdTCPMS {
-				return -1, errors.New("suspicious retransmission detected in tcp handshake")
-			}
-			return second, nil
-		}
-		if i == pingHighLatencyRetries-1 {
-			return -1, errors.New("latency remains high after retries")
-		}
-	}
-	return latency, nil
-}

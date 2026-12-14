@@ -72,14 +72,13 @@ $command = if ($args.Count -gt 0) { $args[0] } else { "install" }
 $payloadArgs = @($args)
 if ($command -in @("uninstall", "remove", "delete", "purge")) {
     Write-Host "[INFO] downloading temporary uninstaller"
-    $payloadArgs = @($command)
 }
 
 $arch = Get-ArchName
 $asset = "cf-probe-windows-$arch.exe"
 $path = if ($InstallVersion -eq "latest") { "latest/download" } else { "download/$InstallVersion" }
 $url = "https://github.com/$Repo/releases/$path/$asset"
-if ($GitHubProxy) {
+if ($GitHubProxy -and -not $url.StartsWith($GitHubProxy.TrimEnd("/") + "/", [System.StringComparison]::Ordinal)) {
     $url = $GitHubProxy.TrimEnd("/") + "/" + $url
 }
 

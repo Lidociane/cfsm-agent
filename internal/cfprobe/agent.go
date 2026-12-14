@@ -207,8 +207,8 @@ func (h rollingProbeHistory) snapshot(now time.Time) ProbeResult {
 	return ProbeResult{RTTMs: medianInt(values), Loss: loss, OK: true}
 }
 
-func Run(configFile string, debug bool, version string) error {
-	paths := defaultPaths()
+func Run(instance, configFile string, debug bool, version string) error {
+	paths := pathsForInstance(instance)
 	if configFile != "" {
 		paths.ConfigFile = configFile
 		paths.ConfigDir = filepath.Dir(configFile)
@@ -249,6 +249,13 @@ func Run(configFile string, debug bool, version string) error {
 	a.log.info("CF-Server-Monitor Go Probe started version=%s platform=%s config=%s", version, platformName(), paths.ConfigFile)
 	a.log.debugf("config id=%s url=%s report_interval=%ds collect_interval=%ds reset_day=%d connection_mode=%s ping_mode=%s interface=%s auto_update=%v",
 		cfg.ServerID, cfg.WorkerURL, cfg.ReportInterval, cfg.CollectInterval, cfg.ResetDay, cfg.ConnectionMode, cfg.PingMode, firstNonEmpty(cfg.Interface, "auto"), cfg.AutoUpdate)
+
+	// 指定 -ping_source 时同步填入首帧 IP：networkWorker 要等 5s ticker 才解析，
+	// 而主循环启动即上报，首帧会带空 IP，被服务端按请求来源 IP 补位成错误的 IP。
+	// 静态 IP 解析只做 net.ParseIP，无网络 IO，不会拖慢启动；未指定时维持原有异步查询。
+	if strings.TrimSpace(cfg.PingSource) != "" {
+		a.probes.IPv4, a.probes.IPv6 = resolvePublicIPs(cfg.PingSource, a.log, cfg.WorkerURL)
+	}
 
 	go a.networkWorker(ctx)
 	if a.usesWSS() {
@@ -366,10 +373,6 @@ func (a *Agent) currentWSSReportIntervalForConfig(cfg Config) time.Duration {
 		return time.Duration(defaultReportIntervalSec) * time.Second
 	}
 	return reportInterval
-}
-
-func (a *Agent) persistentUsesWSS() bool {
-	return persistentUsesWSSConfig(a.configSnapshot())
 }
 
 func persistentUsesWSSConfig(cfg Config) bool {
@@ -1053,11 +1056,6 @@ func (a *Agent) metricsForReport(m Metrics, reportAt time.Time) map[string]any {
 	return metrics
 }
 
-func (a *Agent) handleReportResponse(statusCode int, respBody []byte, headers http.Header) {
-	now := time.Now()
-	a.handleTimedReportResponse(statusCode, respBody, headers, now, now)
-}
-
 func (a *Agent) handleTimedReportResponse(statusCode int, respBody []byte, headers http.Header, started, received time.Time) {
 	a.log.debugf("report response http=%d body=%s", statusCode, strings.TrimSpace(string(respBody)))
 	// 自动建号结果可能出现在任意状态码上（created/reused 通常为 2xx，failed 为 404；
@@ -1165,21 +1163,19 @@ func (a *Agent) networkWorker(ctx context.Context) {
 			snap := ProbeSnapshot{}
 			needUpdate := false
 			if lastIP.IsZero() || now.Sub(lastIP) >= 10*time.Minute {
-				usePublicDNS := usePublicDNSResolver(cfg)
-				snap.IPv4 = lookupPublicIP("tcp4", a.log, usePublicDNS)
-				snap.IPv6 = lookupPublicIP("tcp6", a.log, usePublicDNS)
+				snap.IPv4, snap.IPv6 = resolvePublicIPs(cfg.PingSource, a.log, cfg.WorkerURL)
 				lastIP = now
 				needUpdate = true
 			}
 			if lastProbe.IsZero() || now.Sub(lastProbe) >= metricsProbeInterval {
-				ctHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.CTNode), measureProbe(cfg.PingMode, cfg.CTNode, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
-				cuHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.CUNode), measureProbe(cfg.PingMode, cfg.CUNode, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
-				cmHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.CMNode), measureProbe(cfg.PingMode, cfg.CMNode, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
-				bdHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.BDNode), measureProbe(cfg.PingMode, cfg.BDNode, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
-				node1History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node1), measureProbe(cfg.PingMode, cfg.Node1, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
-				node2History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node2), measureProbe(cfg.PingMode, cfg.Node2, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
-				node3History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node3), measureProbe(cfg.PingMode, cfg.Node3, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
-				node4History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node4), measureProbe(cfg.PingMode, cfg.Node4, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				ctHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.CTNode), measureProbe(cfg.PingMode, cfg.CTNode, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				cuHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.CUNode), measureProbe(cfg.PingMode, cfg.CUNode, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				cmHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.CMNode), measureProbe(cfg.PingMode, cfg.CMNode, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				bdHistory.add(now, probeHistoryKey(cfg.PingMode, cfg.BDNode), measureProbe(cfg.PingMode, cfg.BDNode, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				node1History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node1), measureProbe(cfg.PingMode, cfg.Node1, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				node2History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node2), measureProbe(cfg.PingMode, cfg.Node2, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				node3History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node3), measureProbe(cfg.PingMode, cfg.Node3, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
+				node4History.add(now, probeHistoryKey(cfg.PingMode, cfg.Node4), measureProbe(cfg.PingMode, cfg.Node4, cfg.PingSource, metricsProbeSampleCount, defaultMetricsTCPPort, a.log))
 				snap.CT = ctHistory.snapshot(now)
 				snap.CU = cuHistory.snapshot(now)
 				snap.CM = cmHistory.snapshot(now)

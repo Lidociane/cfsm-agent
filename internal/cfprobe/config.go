@@ -5,10 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -116,6 +116,18 @@ func normalizeInterfaceList(raw string) (string, error) {
 	return joined, nil
 }
 
+// normalizePingSource 校验安装参数指定的探测源 IP；留空表示由系统路由自动选择。
+func normalizePingSource(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if net.ParseIP(raw) == nil {
+		return "", fmt.Errorf("ping_source 参数非法: %q", raw)
+	}
+	return raw, nil
+}
+
 func parseKVFile(path string) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -167,6 +179,7 @@ func readConfig(path string) (Config, error) {
 	cfg.ResetDay = parseIntDefault(values["RESET_DAY"], cfg.ResetDay)
 	cfg.ConnectionMode, _ = normalizeConnectionMode(values["CONNECTION_MODE"])
 	cfg.PingMode, _ = normalizePingMode(values["PING_MODE"])
+	cfg.PingSource, _ = normalizePingSource(values["PING_SOURCE"])
 	cfg.UA = normalizeUserAgentValue(values["UA"])
 	cfg.AutoUpdate = values["AUTO_UPDATE"] == "1"
 	cfg.UpdateProxy = strings.TrimSpace(values["UPDATE_PROXY"])
@@ -205,6 +218,7 @@ func writeConfig(path string, cfg Config) error {
 	writeKV("RESET_DAY", strconv.Itoa(cfg.ResetDay))
 	writeKV("CONNECTION_MODE", cfg.ConnectionMode)
 	writeKV("PING_MODE", cfg.PingMode)
+	writeKV("PING_SOURCE", cfg.PingSource)
 	writeKV("UA", cfg.UA)
 	if cfg.AutoUpdate {
 		writeKV("AUTO_UPDATE", "1")
@@ -287,11 +301,3 @@ func splitInterfaceSet(raw string) map[string]bool {
 	return out
 }
 
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
-}
